@@ -1,4 +1,4 @@
-use crate::core::{ConfigManager, StateManager, run_installer};
+use crate::core::{ConfigManager, StateManager};
 use crate::cli::{Arch, UpdateArgs};
 use crate::utils::retry::{execute_with_retry, RetryConfig};
 use anyhow::Result;
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 use dialoguer::{Select, theme::ColorfulTheme, Confirm};
+use std::io::IsTerminal;
 use zip::ZipWriter;
 use zip::write::FileOptions;
 use zip::read::ZipArchive;
@@ -203,7 +204,7 @@ pub async fn execute(args: UpdateArgs, config: &ConfigManager, state: &mut State
                             if crate::core::normalize_version(&dep_latest) != crate::core::normalize_version(&dep_entry.version) {
                                 reporter.say(&format!("    Dependency update available: {} -> {}", dep_entry.version, dep_latest));
                                 if !args.dry_run {
-                                    match install_release(dep, &dep_latest, &dep_release, token, config, state, None, args.quiet, Some(dep_entry.version.clone()), &args.arch).await {
+                                    match install_release(dep, &dep_latest, &dep_release, token, config, state, None, args.quiet, false, Some(dep_entry.version.clone()), &args.arch).await {
                                         Ok(_) => reporter.say(&format!("    Updated dependency {} to {}", dep, dep_latest)),
                                         Err(e) => reporter.err(&format!("    Failed to update dependency {}: {}", dep, e)),
                                     }
@@ -264,7 +265,7 @@ pub async fn execute(args: UpdateArgs, config: &ConfigManager, state: &mut State
                     .unwrap_or(false);
                 let installer_only = !is_folder_app;
                 let selected_asset = if let Some(asset_name) = &args.asset {
-                    // User-specified asset (from WebUI picker): look it up by name
+                    // User-specified asset (from `--asset`): look it up by name
                     release
                         .assets
                         .iter()
@@ -298,7 +299,7 @@ pub async fn execute(args: UpdateArgs, config: &ConfigManager, state: &mut State
                             }
                         })
                         .collect();
-                    if args.quiet || installer_assets.is_empty() {
+                    if args.quiet || args.yes || installer_assets.is_empty() {
                         default
                     } else {
                         // Sort: .msi first, then .exe, then alphabetical
@@ -330,7 +331,7 @@ pub async fn execute(args: UpdateArgs, config: &ConfigManager, state: &mut State
                         }
                     }
                 };
-                match install_release(repo_name, &latest_version, &release, token, config, state, Some(selected_asset), args.quiet, Some(current_version.to_string()), &args.arch).await {
+                match install_release(repo_name, &latest_version, &release, token, config, state, Some(selected_asset), args.quiet, args.interactive, Some(current_version.to_string()), &args.arch).await {
                     Ok(_) => {
                         // Clear update-available flag and bump version in state.
                         if let Some(entry) = state.get_mut().installed.get_mut(repo_name) {
@@ -410,6 +411,7 @@ pub(crate) async fn install_release(
     state: &mut StateManager,
     selected_asset: Option<GitHubAsset>,
     quiet: bool,
+    interactive: bool,
     previous_version: Option<String>,
     arch: &Arch,
 ) -> Result<()> {
@@ -488,23 +490,12 @@ pub(crate) async fn install_release(
         )
         .await?;
 
-        if config_data.verify_checksums {
-            match expected_hash {
-                Some(expected) => {
-                    let bytes = std::fs::read(&download_path)?;
-                    let actual = crate::core::assets::calculate_sha256_bytes(&bytes);
-                    if !expected.eq_ignore_ascii_case(&actual) {
-                        let _ = std::fs::remove_file(&download_path);
-                        return Err(anyhow::anyhow!("Checksum mismatch for {}", asset.name));
-                    }
-                }
-                None => {
-                    let _ = std::fs::remove_file(&download_path);
-                    return Err(anyhow::anyhow!(
-                        "Checksum verification enabled but no checksum available for {}",
-                        asset.name
-                    ));
-                }
+        if let Some(expected) = expected_hash {
+            let bytes = std::fs::read(&download_path)?;
+            let actual = crate::core::assets::calculate_sha256_bytes(&bytes);
+            if !expected.eq_ignore_ascii_case(&actual) {
+                let _ = std::fs::remove_file(&download_path);
+                return Err(anyhow::anyhow!("Checksum mismatch for {}", asset.name));
             }
         }
     }
@@ -564,7 +555,7 @@ pub(crate) async fn install_release(
         // and how to remove it later.
         let before = crate::core::scan_uninstall_entries();
 
-        run_installer(&download_path)?;
+        crate::core::elevate::run_installer_with(&download_path, interactive)?;
         if !quiet {
             println!("  Installer ran: {}", asset.name);
         }
@@ -639,12 +630,16 @@ pub(crate) async fn install_folder_app(
     if !quiet {
         println!("\n  === Folder app update: {} ===", repo);
         println!("  Please close the running application before updating.");
-        let confirmed = Confirm::new()
-            .with_prompt("Close the app and continue with update?")
-            .default(false)
-            .interact()?;
-        if !confirmed {
-            return Err(anyhow::anyhow!("Update cancelled by user"));
+        if std::io::stdin().is_terminal() {
+            let confirmed = Confirm::new()
+                .with_prompt("Close the app and continue with update?")
+                .default(false)
+                .interact()?;
+            if !confirmed {
+                return Err(anyhow::anyhow!("Update cancelled by user"));
+            }
+        } else {
+            println!("  No terminal to ask in: continuing. The folder is backed up first.");
         }
     }
 
@@ -736,11 +731,7 @@ fn install_folder_app_inner(download_path: &Path, install_dir: &Path) -> Result<
     } else {
         // Copy the downloaded file (exe/portable) into the folder, overwriting
         let dest = install_dir.join(download_path.file_name().unwrap());
-        // Write to temp file first, then atomic rename to avoid corrupting
-        // existing binary if copy fails midway (disk full, permissions, crash).
-        let temp_dest = dest.with_extension("tmp");
-        fs::copy(download_path, &temp_dest)?;
-        fs::rename(&temp_dest, &dest)?;
+        fs::copy(download_path, &dest)?;
         Ok(())
     }
 }
@@ -782,6 +773,13 @@ fn find_main_exe(install_dir: &Path) -> Option<PathBuf> {
         let entry = entry.ok()?;
         let path = entry.path();
         if path.is_file() && path.extension().map(|e| e == "exe").unwrap_or(false) {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if crate::core::assets::is_uninstaller_name(&stem) {
+                continue;
+            }
             return Some(path);
         }
     }
@@ -826,20 +824,26 @@ fn backup_folder_as_zip(source_dir: &Path, zip_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Restore a folder from a zip backup atomically.
-/// Extracts to a temp directory first, then atomically swaps with dest_dir.
+/// Restore a folder from a zip backup (clears dest first).
 fn restore_folder_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<()> {
-    // Create temp directory for extraction
-    let temp_dir = tempfile::tempdir()?;
-    let temp_dest = temp_dir.path().join("restore");
+    if dest_dir.exists() {
+        for entry in fs::read_dir(dest_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
 
-    // Extract to temp directory first
     let file = fs::File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        let out_path = temp_dest.join(file.mangled_name());
+        let out_path = dest_dir.join(file.mangled_name());
 
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
@@ -852,17 +856,6 @@ fn restore_folder_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<()> {
             io::copy(&mut file, &mut out_file)?;
         }
     }
-
-    // Verify extraction produced content
-    if !temp_dest.exists() || fs::read_dir(&temp_dest)?.next().is_none() {
-        anyhow::bail!("Backup extraction produced empty directory");
-    }
-
-    // Atomically swap: remove dest_dir, rename temp to dest
-    if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir)?;
-    }
-    fs::rename(&temp_dest, dest_dir)?;
 
     Ok(())
 }

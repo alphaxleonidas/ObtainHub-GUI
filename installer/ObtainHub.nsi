@@ -279,7 +279,14 @@ SectionEnd
 Section "Uninstall"
   Call un.RemoveFromUserPath
 
-  RMDir /r "$INSTDIR"
+  Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\ohub-gui.exe"
+  Delete "$INSTDIR\ohub.exe.old"
+  Delete "$INSTDIR\ohub-update-staging.exe"
+  Delete "$INSTDIR\ohub-update-staging.msi"
+  Delete "$INSTDIR\ohub-update-restart.ps1"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
 
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_GUID}"
   ; Also drop the shared MSI marker so a later install does not see a stale install.

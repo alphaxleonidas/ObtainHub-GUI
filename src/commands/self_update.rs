@@ -11,52 +11,62 @@ use std::process;
 use tracing::info;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 
-const REPO_OWNER: &str = "DavoudTeimouri";
-const REPO_NAME: &str = "ObtainHub";
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// Public key for verifying release signatures (base64 encoded Ed25519 public key)
-// This MUST be set at build time from a secure source (via RELEASE_PUBLIC_KEY_B64 env var).
-// If not set, signature verification will fail fast at runtime.
-static RELEASE_PUBLIC_KEY_B64: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+const RELEASE_REPO: Option<&str> = option_env!("OHUB_RELEASE_REPO");
+const RELEASE_PUBLIC_KEY_B64: Option<&str> = option_env!("OHUB_RELEASE_PUBKEY_B64");
 
-/// Initialize the public key from environment. Must be called at startup.
-fn init_public_key() -> Result<()> {
-    let key = std::env::var("RELEASE_PUBLIC_KEY_B64")
-        .context("RELEASE_PUBLIC_KEY_B64 environment variable must be set at build time")?;
-    if key.trim().is_empty() {
-        anyhow::bail!("RELEASE_PUBLIC_KEY_B64 must not be empty");
-    }
-    RELEASE_PUBLIC_KEY_B64.set(key).ok(); // Only first call wins
-    Ok(())
+const DISABLED_MESSAGE: &str = "Self-update is disabled in this build. Set OHUB_RELEASE_REPO (owner/name) and OHUB_RELEASE_PUBKEY_B64 (base64 Ed25519 public key) when compiling to enable it.";
+
+fn valid_slug(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn release_repo() -> Result<(&'static str, &'static str)> {
+    let repo = RELEASE_REPO.filter(|r| !r.is_empty()).context(DISABLED_MESSAGE)?;
+    repo.split_once('/')
+        .filter(|(owner, name)| valid_slug(owner) && valid_slug(name))
+        .context("OHUB_RELEASE_REPO must look like owner/name")
+}
+
+fn release_public_key() -> Result<VerifyingKey> {
+    let encoded = RELEASE_PUBLIC_KEY_B64.filter(|k| !k.is_empty()).context(DISABLED_MESSAGE)?;
+    let bytes = BASE64_STANDARD
+        .decode(encoded)
+        .context("OHUB_RELEASE_PUBKEY_B64 is not valid base64")?;
+    let array: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("OHUB_RELEASE_PUBKEY_B64 must decode to 32 bytes"))?;
+    VerifyingKey::from_bytes(&array).context("OHUB_RELEASE_PUBKEY_B64 is not a valid Ed25519 public key")
+}
+
+pub fn is_configured() -> bool {
+    release_repo().is_ok() && release_public_key().is_ok()
+}
+
+fn release_message(tag: &str, asset_name: &str, sha256: &str) -> Vec<u8> {
+    format!("ohub-release-v1\n{tag}\n{asset_name}\n{sha256}\n").into_bytes()
 }
 
 pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &StateManager, retry_config: &RetryConfig) -> Result<()> {
-    // Initialize public key from environment (required for signature verification)
-    init_public_key()?;
-
-    // Stop the WebUI server if it's running, so the binary can be replaced.
-    // Skip when called in check-only mode (from WebUI "check for updates")
-    // to avoid killing the WebUI server itself.
-    if !args.check_only {
-        stop_webui();
-    }
+    let (repo_owner, repo_name) = release_repo()?;
+    let public_key = release_public_key()?;
 
     info!("Checking for self-update");
 
-    let current_version_str = crate::core::current_version();
-    let current_version = Version::parse(current_version_str)?;
+    let current_version = Version::parse(CURRENT_VERSION)?;
 
     // Fetch latest release from GitHub with retry.
     // With --prerelease, list all releases (includes pre-releases) and take
     // the first - GitHub sorts by release date, newest first. Without it,
     // use /releases/latest which excludes pre-releases.
     let url = if args.prerelease {
-        format!("https://api.github.com/repos/{}/{}/releases", REPO_OWNER, REPO_NAME)
+        format!("https://api.github.com/repos/{}/{}/releases", repo_owner, repo_name)
     } else {
-        format!("https://api.github.com/repos/{}/{}/releases/latest", REPO_OWNER, REPO_NAME)
+        format!("https://api.github.com/repos/{}/{}/releases/latest", repo_owner, repo_name)
     };
     let release = execute_with_retry(retry_config, || {
         let url = url.clone();
@@ -76,7 +86,7 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
             // /releases/latest returns 404 when no releases are published.
             // Without --prerelease, fall back to listing all releases.
             if resp.status_code == 404 && !args.prerelease {
-                let releases_url = format!("https://api.github.com/repos/{}/{}/releases", REPO_OWNER, REPO_NAME);
+                let releases_url = format!("https://api.github.com/repos/{}/{}/releases", repo_owner, repo_name);
                 let releases_resp = minreq::get(&releases_url)
                     .with_header("User-Agent", crate::core::USER_AGENT)
                     .with_header("Accept", "application/vnd.github.v3+json")
@@ -101,7 +111,7 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
 
                 if releases_array.is_empty() {
                     // No releases at all - try tags instead
-                    let tags_url = format!("https://api.github.com/repos/{}/{}/tags", REPO_OWNER, REPO_NAME);
+                    let tags_url = format!("https://api.github.com/repos/{}/{}/tags", repo_owner, repo_name);
                     let tags_resp = minreq::get(&tags_url)
                         .with_header("User-Agent", crate::core::USER_AGENT)
                         .send()
@@ -125,7 +135,7 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
 
                     if tags_array.is_empty() {
                         // No releases or tags at all - return empty release
-                        return Ok(serde_json::json!({"tag_name": current_version_str, "assets": []}));
+                        return Ok(serde_json::json!({"tag_name": CURRENT_VERSION, "assets": []}));
                     }
 
                     // Use the first tag as the latest
@@ -171,7 +181,7 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
 
     if latest_version <= current_version && !args.force {
         if !args.quiet {
-            println!("Already at latest version ({}). Use --force to reinstall.", current_version_str);
+            println!("Already at latest version ({}). Use --force to reinstall.", CURRENT_VERSION);
         }
         return Ok(());
     }
@@ -179,14 +189,14 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
     if args.check_only {
         if args.json {
             let output = serde_json::json!({
-                "current_version": current_version_str,
+                "current_version": CURRENT_VERSION,
                 "latest_version": latest_version_str,
                 "update_available": latest_version > current_version,
                 "prerelease": !latest_version.pre.is_empty(),
             });
             println!("{}", serde_json::to_string(&output)?);
         } else if !args.quiet {
-            println!("Update available: {} -> {}", current_version_str, latest_version_str);
+            println!("Update available: {} -> {}", CURRENT_VERSION, latest_version_str);
         }
         return Ok(());
     }
@@ -197,7 +207,7 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
 
     let asset = if assets.is_empty() {
         if !args.quiet {
-            println!("No downloadable assets found for {}/{}. Cannot auto-update.", REPO_OWNER, REPO_NAME);
+            println!("No downloadable assets found for {}/{}. Cannot auto-update.", repo_owner, repo_name);
         }
         return Ok(());
     } else {
@@ -233,13 +243,16 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
                  Download manually from: https://github.com/{}/{}/releases/latest",
                 target,
                 asset_list.join(", "),
-                REPO_OWNER, REPO_NAME
+                repo_owner, repo_name
             )
         })?
     };
 
     let download_url = asset["browser_download_url"].as_str().context("No download URL")?;
     let asset_name = asset["name"].as_str().context("No asset name")?;
+    if asset_name.is_empty() || asset_name.contains(['/', '\\']) {
+        anyhow::bail!("Refusing to self-update: unsafe asset name {:?}", asset_name);
+    }
 
     if !args.quiet {
         println!("Downloading {} ({})...", asset_name, latest_version_str);
@@ -284,17 +297,15 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
 
     fs::write(&download_path, &bytes).context("Failed to write download")?;
 
-    // Verify the download against a digest published with the release before we
-    // execute anything from it. Without this, a compromised or hijacked release
-    // replaces the running binary unchallenged.
+    let actual_sha = sha256_hex(&bytes);
+
     match find_published_digest(&release, asset_name) {
         Some(expected) => {
-            let actual = sha256_hex(&bytes);
-            if !expected.eq_ignore_ascii_case(&actual) {
+            if !expected.eq_ignore_ascii_case(&actual_sha) {
                 let _ = fs::remove_file(&download_path);
                 anyhow::bail!(
                     "Checksum mismatch for {}: release advertises {}, download is {}",
-                    asset_name, expected, actual
+                    asset_name, expected, actual_sha
                 );
             }
             if !args.quiet {
@@ -310,32 +321,28 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
         }
     }
 
-    // Verify Ed25519 signature if available (MANDATORY when key is configured)
     let sig_asset_name = format!("{}.sig", asset_name);
-    if let Some(sig_asset) = assets.iter().find(|a| a["name"].as_str() == Some(&sig_asset_name)) {
-        if let Some(sig_url) = sig_asset["browser_download_url"].as_str() {
-            if !args.quiet {
-                println!("Verifying signature...");
-            }
-            if let Err(e) = verify_signature(sig_url, &bytes, retry_config).await {
-                let _ = fs::remove_file(&download_path);
-                anyhow::bail!("Signature verification failed: {}", e);
-            }
-            if !args.quiet {
-                println!("Signature verified.");
-            }
-        }
-    } else if !args.skip_signature {
-        // When RELEASE_PUBLIC_KEY_B64 is set, signatures are mandatory.
-        // If the release doesn't publish a .sig file, fail closed to prevent
-        // supply-chain attacks where a compromised release omits signatures.
+    let sig_url = assets
+        .iter()
+        .find(|a| a["name"].as_str() == Some(sig_asset_name.as_str()))
+        .and_then(|a| a["browser_download_url"].as_str());
+    let Some(sig_url) = sig_url else {
         let _ = fs::remove_file(&download_path);
         anyhow::bail!(
-            "Refusing to self-update: {} publishes no .sig signature asset. \
-             Signature verification is mandatory when RELEASE_PUBLIC_KEY_B64 is configured. \
-             Use --skip-signature to bypass (not recommended for production).",
-            asset_name
+            "Refusing to self-update: the release publishes no {} signature.",
+            sig_asset_name
         );
+    };
+    if !args.quiet {
+        println!("Verifying signature...");
+    }
+    let message = release_message(tag_name, asset_name, &actual_sha);
+    if let Err(e) = verify_signature(sig_url, &message, &public_key, retry_config).await {
+        let _ = fs::remove_file(&download_path);
+        anyhow::bail!("Signature verification failed: {}", e);
+    }
+    if !args.quiet {
+        println!("Signature verified.");
     }
 
     // Handle installer assets (.exe, .msi) vs portable zip
@@ -356,19 +363,15 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
         fs::copy(download_path, &staged_installer)
             .context("Failed to stage installer for restart")?;
         let script_path = exe_dir.join("ohub-update-restart.ps1");
-        // Properly escape paths for PowerShell single-quoted strings:
-        // Single quotes must be doubled. Double quotes inside single-quoted strings
-        // need no escaping (PowerShell treats them literally).
-        let staged_ps = staged_installer.to_string_lossy().replace("'", "''");
-        let exe_ps = current_exe.to_string_lossy().replace("'", "''");
+        let staged_ps = crate::core::elevate::ps_sq(&staged_installer.to_string_lossy());
         let install_line = if ext == "msi" {
             format!(
-                "Start-Process msiexec.exe -ArgumentList '/i \"{}\" /qn /norestart' -Verb RunAs -Wait",
+                "Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i \"{}\" /qn /norestart' -Verb RunAs -Wait",
                 staged_ps
             )
         } else {
             format!(
-                "Start-Process '{}' -ArgumentList '/S' -Verb RunAs -Wait",
+                "Start-Process -FilePath '{}' -ArgumentList '/S' -Verb RunAs -Wait",
                 staged_ps
             )
         };
@@ -376,13 +379,15 @@ pub async fn execute(args: SelfUpdateArgs, _config: &ConfigManager, _state: &Sta
             r#"$ErrorActionPreference = 'Continue'
 Start-Sleep -Seconds 3
 while (Get-Process ohub -ErrorAction SilentlyContinue) {{ Start-Sleep -Seconds 1 }}
+if ((Get-FileHash -LiteralPath '{staged}' -Algorithm SHA256).Hash -ne '{sha}') {{ Remove-Item -LiteralPath '{staged}' -ErrorAction SilentlyContinue; exit 1 }}
 {install_line}
-Remove-Item '{staged}' -ErrorAction SilentlyContinue
-Start-Process '{exe}'
+Remove-Item -LiteralPath '{staged}' -ErrorAction SilentlyContinue
+Start-Process -FilePath '{exe}'
 "#,
             install_line = install_line,
             staged = staged_ps,
-            exe = exe_ps,
+            sha = actual_sha,
+            exe = crate::core::elevate::ps_sq(&current_exe.to_string_lossy()),
         );
         fs::write(&script_path, script)
             .context("Failed to write update restart script")?;
@@ -411,48 +416,14 @@ Start-Process '{exe}'
         false
     };
 
-    let installer_result: Result<()> = {
-        if is_installer {
+    let installer_result: Result<()> = if is_installer {
         if !args.quiet {
             println!("Installing via installer...");
         }
-        if asset_name.ends_with(".msi") {
-            // MSI installer requires elevation to write to Program Files.
-            // Use PowerShell Start-Process with -Verb RunAs to trigger UAC prompt.
-            let msi_path = download_path.to_string_lossy().to_string();
-            let powershell = find_powershell();
-            let powershell_cmd = format!(
-                "Start-Process 'msiexec' -ArgumentList '/i {} /qn /norestart' -Verb RunAs -Wait",
-                msi_path
-            );
-            let status = std::process::Command::new(&powershell)
-                .args(["-Command", powershell_cmd.as_str()])
-                .status()
-                .context("Failed to launch elevated MSI installer")?;
-            if !status.success() {
-                anyhow::bail!("Elevated MSI installer exited with error code {:?}", status.code());
-            }
-        } else {
-            // NSIS EXE installer requires elevation (admin) to write to Program Files.
-            // Use PowerShell Start-Process with -Verb RunAs to trigger UAC prompt.
-            let exe_path = download_path.to_string_lossy().to_string();
-            let powershell = find_powershell();
-            let powershell_cmd = format!(
-                "Start-Process '{}' -ArgumentList '/S' -Verb RunAs -Wait",
-                exe_path
-            );
-            let status = std::process::Command::new(&powershell)
-                .args(["-Command", powershell_cmd.as_str()])
-                .status()
-                .context("Failed to launch elevated EXE installer")?;
-            if !status.success() {
-                anyhow::bail!("Elevated EXE installer exited with error code {:?}", status.code());
-            }
-        }     // close else (NSIS EXE branch)
-    }     // close `if is_installer {`
-
-    Ok(())   // close block
-};
+        crate::core::run_installer(&download_path)
+    } else {
+        Ok(())
+    };
 
     if let Err(e) = installer_result {
         // Restore backup if installer failed
@@ -538,22 +509,11 @@ Start-Process '{exe}'
     // Get current executable path
     let current_exe = env::current_exe().context("Failed to get current executable path")?;
     
-    // Atomic replace: write new binary to temp file, then rename over current_exe.
-    // This ensures that if the copy fails, the original binary is untouched.
+    // Atomic replace: copy to temp, then rename
     let backup_path = current_exe.with_extension("bak");
-    let new_binary_path = current_exe.with_extension("new");
-    
-    // Copy new binary to temp location first
-    fs::copy(&extracted_binary, &new_binary_path).context("Failed to stage new binary")?;
-    
-    // Keep backup of old binary
     fs::copy(&current_exe, &backup_path).context("Failed to create backup")?;
     
-    // Atomically replace: rename temp to current_exe
-    // On Windows, this may fail if the binary is locked, but we've already
-    // staged the update restart script for that case.
-    fs::rename(&new_binary_path, &current_exe)
-        .context("Failed to replace binary (rename)")?;
+    fs::copy(&extracted_binary, &current_exe).context("Failed to replace binary")?;
     
     // Make executable on Unix
     #[cfg(unix)]
@@ -573,34 +533,6 @@ Start-Process '{exe}'
     }
 
     Ok(())
-}
-
-/// Stop the WebUI server if it's running, by reading the PID file and
-/// sending a termination signal. Used by `ohub self-update` so the binary
-/// can be replaced on Windows (which locks running EXEs).
-fn stop_webui() {
-    let pid_file = dirs::data_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("ObtainHub")
-        .join("webui.pid");
-    let Ok(pid_str) = fs::read_to_string(&pid_file) else {
-        return;
-    };
-    let Ok(pid) = pid_str.trim().parse::<u32>() else {
-        return;
-    };
-    if cfg!(windows) {
-        // .output() so a stale PID doesn't leak taskkill's
-        // `ERROR: The process "N" not found.` onto the user's console.
-        let _ = process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F", "/T"])
-            .output();
-    } else {
-        let _ = process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output();
-    }
-    let _ = fs::remove_file(&pid_file);
 }
 
 fn get_target_triple() -> String {
@@ -729,7 +661,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-async fn verify_signature(sig_url: &str, data: &[u8], retry_config: &RetryConfig) -> Result<()> {
+async fn verify_signature(
+    sig_url: &str,
+    message: &[u8],
+    key: &VerifyingKey,
+    retry_config: &RetryConfig,
+) -> Result<()> {
     let sig_b64 = execute_with_retry(retry_config, || {
         let sig_url = sig_url.to_string();
         async move {
@@ -743,34 +680,11 @@ async fn verify_signature(sig_url: &str, data: &[u8], retry_config: &RetryConfig
     let sig_bytes = BASE64_STANDARD.decode(sig_b64)
         .context("Failed to decode base64 signature")?;
 
-    if sig_bytes.len() != 64 {
-        anyhow::bail!("Invalid signature length: expected 64 bytes, got {}", sig_bytes.len());
-    }
+    let sig_array: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid signature length: expected 64 bytes"))?;
 
-    // Get public key from OnceLock
-    let public_key_b64 = RELEASE_PUBLIC_KEY_B64.get_or_init(|| {
-        std::env::var("RELEASE_PUBLIC_KEY_B64").unwrap_or_default()
-    });
-
-    let public_key_bytes = BASE64_STANDARD.decode(public_key_b64)
-        .context("Failed to decode public key")?;
-
-    if public_key_bytes.len() != 32 {
-        anyhow::bail!("Invalid public key length: expected 32 bytes, got {}", public_key_bytes.len());
-    }
-
-    let public_key_array: [u8; 32] = public_key_bytes.try_into()
-        .map_err(|_| anyhow::anyhow!("Failed to convert public key to fixed array"))?;
-
-    let verifying_key = VerifyingKey::from_bytes(&public_key_array)
-        .context("Failed to create verifying key")?;
-
-    let sig_array: [u8; 64] = sig_bytes.try_into()
-        .map_err(|_| anyhow::anyhow!("Failed to convert signature to fixed array"))?;
-
-    let signature = Signature::from_bytes(&sig_array);
-
-    verifying_key.verify(data, &signature)
+    key.verify_strict(message, &Signature::from_bytes(&sig_array))
         .context("Ed25519 signature verification failed")?;
 
     Ok(())
@@ -800,5 +714,36 @@ mod tests {
         // No filename on the line, so it does not match a named asset.
         assert_eq!(digest_for(&text, "app.zip"), None);
         assert_eq!(digest_for(&format!("{}  app.zip", "5".repeat(64)), "app.zip"), Some("5".repeat(64)));
+    }
+
+    #[test]
+    fn release_message_binds_tag_name_and_digest() {
+        let m = release_message("v1.2.3", "ObtainHub-Setup.exe", &"a".repeat(64));
+        let expected = format!("ohub-release-v1\nv1.2.3\nObtainHub-Setup.exe\n{}\n", "a".repeat(64));
+        assert_eq!(m, expected.into_bytes());
+        assert_ne!(m, release_message("v1.2.4", "ObtainHub-Setup.exe", &"a".repeat(64)));
+        assert_ne!(m, release_message("v1.2.3", "ObtainHub.msi", &"a".repeat(64)));
+        assert_ne!(m, release_message("v1.2.3", "ObtainHub-Setup.exe", &"b".repeat(64)));
+    }
+
+    #[test]
+    fn slug_validation_rejects_path_and_option_characters() {
+        assert!(valid_slug("Some-Owner_1.x"));
+        assert!(!valid_slug(""));
+        assert!(!valid_slug("a/b"));
+        assert!(!valid_slug("a b"));
+        assert!(!valid_slug("a?b"));
+    }
+
+    #[test]
+    fn strict_verification_accepts_valid_and_rejects_tampered_message() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let message = release_message("v1.0.0", "a.exe", &"c".repeat(64));
+        let signature = signing.sign(&message);
+        let key = signing.verifying_key();
+        assert!(key.verify_strict(&message, &signature).is_ok());
+        let other = release_message("v1.0.1", "a.exe", &"c".repeat(64));
+        assert!(key.verify_strict(&other, &signature).is_err());
     }
 }

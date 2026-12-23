@@ -114,6 +114,7 @@ pub async fn execute(
         state,
         Some(asset),
         args.quiet,
+        false,
         Some(entry.version.clone()),
         &args.arch,
     )

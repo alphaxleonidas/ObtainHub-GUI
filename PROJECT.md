@@ -35,8 +35,7 @@ Before tagging:
 
 1. All four version sites bumped — `Cargo.toml`, `installer/ObtainHub.nsi`
    `!define VERSION`, `installer/setup.wxs` (`Version` + `Comments`),
-   `CHANGELOG.md`, plus `src/webui/static/index.html` (footer `#versionBadge`
-   fallback + `style.css?v=` cache-buster).
+   `CHANGELOG.md`, plus `gui/Cargo.toml`.
 2. `## [vX.Y.Z]` section written and non-empty.
 3. `cargo test` green.
 4. `makensis installer/ObtainHub.nsi` — zero warnings.
@@ -264,10 +263,11 @@ A command needs `&mut` only when it writes config.
 | `tui` | ratatui + crossterm; keybindings shown in the header. Two constraints: the app list is rendered into `chunks[2]` (the filter bar row collapses to 0 when no filter is active), and any command that prints to stdout must set `app.clear_screen = true` so the main loop wipes the alternate screen before the next draw. |
 | `config` | get / set / list |
 | `backup`, `restore` | backup and restore. The apps go where the config in effect says they go, and `--target-config` / `--target-state` write the restored files into the directory you name. |
-| `self-update` | updates ohub; downloads installer (`.exe`/`.msi`) or portable `.zip`. Runs MSI/EXE silently, extracts zip. Checksum verified against release `SHA256SUMS`. Ed25519 signature if present (`--skip-signature` to bypass). |
+| `self-update` | updates ohub; downloads installer (`.exe`/`.msi`) or portable `.zip`. Runs MSI/EXE silently, extracts zip. Checksum verified against release `SHA256SUMS`. Mandatory Ed25519 signature bound to tag, asset name and SHA-256; build-time `OHUB_RELEASE_REPO` + `OHUB_RELEASE_PUBKEY_B64` required, otherwise disabled. |
 | `completion` | bash, elvish, fish, powershell, zsh |
 | `doctor` | environment diagnostics |
 | `info` | repo metadata |
+| `assets` | lists a release's files (`--tag`, `--prerelease`); used by the GUI asset picker |
 | `reset` | reset state and config |
 
 ### `check --all` semantics

@@ -19,7 +19,7 @@ fn help_lists_core_commands() {
         .success()
         .stdout(predicate::str::contains("search"))
         .stdout(predicate::str::contains("install"))
-        .stdout(predicate::str::contains("webui"));
+        .stdout(predicate::str::contains("update"));
 }
 
 #[test]

@@ -36,16 +36,23 @@ jobs:
 
       - name: Create and push the tag
         shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git rev-parse "${{ inputs.tag }}" >/dev/null 2>&1; then
-            echo "::error::Tag ${{ inputs.tag }} already exists"
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag must look like v1.2.3 or v1.2.3-rc1"
             exit 1
           fi
-          git tag -a "${{ inputs.tag }}" -m "Release ${{ inputs.tag }}"
-          git push origin "refs/tags/${{ inputs.tag }}"
-          echo "Pushed ${{ inputs.tag }} - a new workflow run will build and publish it."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+            echo "::error::Tag $TAG already exists"
+            exit 1
+          fi
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
+          echo "Pushed $TAG - a new workflow run will build and publish it."
 
   check:
     name: Check (test + clippy)
@@ -56,13 +63,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          target: x86_64-pc-windows-msvc
-
-      - name: Add Windows target
-        run: rustup target add x86_64-pc-windows-msvc
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-msvc
+          rustup default stable
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -109,26 +113,42 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  check-gui:
+    name: Compile check (GUI)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+
+      - name: Compile check
+        shell: bash
+        run: cargo check --manifest-path gui/Cargo.toml
+
   build:
     name: Build Rust Release
     runs-on: windows-latest
     if: startsWith(github.ref, 'refs/tags/')
     env:
       CARGO_TERM_COLOR: always
+      OHUB_RELEASE_REPO: ${{ github.repository }}
+      OHUB_RELEASE_PUBKEY_B64: ${{ vars.OHUB_RELEASE_PUBKEY_B64 }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          target: x86_64-pc-windows-msvc
-          components: rust-src
-
-      - name: Add Windows target
-        run: rustup target add x86_64-pc-windows-msvc
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rust-src --target x86_64-pc-windows-msvc
+          rustup default stable
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -279,7 +299,7 @@ jobs:
         run: |
           # Pinned to 3.11 on purpose. NSIS 3.13 produces "Invalid opcode" installers.
           # SourceForge is unreliable (returns HTML error pages instead of binaries).
-          # Use GitHub releases + winget + choco as reliable sources.
+          # Use winget and choco; no unverified direct download.
           #
           $nsisVersions = @("3.11", "3.10.1")
           $installed = $false
@@ -308,44 +328,9 @@ jobs:
             }
           }
 
-          # 3. Direct download from GitHub releases (more reliable than SourceForge)
           if (-not $installed) {
-            Write-Host "Package managers failed, trying GitHub releases download..."
-            $urls = @()
-            foreach ($v in $nsisVersions) {
-              $urls += "https://github.com/nsis-maint/nsis/releases/download/nsis-$v/nsis-$v-setup.exe"
-            }
-
-            $installerPath = "$env:TEMP\nsic-setup.exe"
-            $downloaded = $false
-            foreach ($url in $urls) {
-              try {
-                Write-Host "Trying: $url"
-                Invoke-WebRequest -Uri $url -OutFile $installerPath -UseBasicParsing -TimeoutSec 120
-                if (Test-Path $installerPath -PathType Leaf) {
-                  $size = (Get-Item $installerPath).Length
-                  Write-Host "Downloaded $size bytes"
-                  if ($size -gt 2000000) {
-                    $downloaded = $true
-                    break
-                  }
-                }
-              } catch {
-                Write-Host "Failed: $($_.Exception.Message)"
-              }
-            }
-
-            if (-not $downloaded) {
-              Write-Host "All NSIS download attempts failed"
-              exit 1
-            }
-
-            & $installerPath /S
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "Direct download install failed: $LASTEXITCODE"
-              exit $LASTEXITCODE
-            }
-            $installed = $true
+            Write-Host "::error::Could not install NSIS from winget or Chocolatey"
+            exit 1
           }
 
           $makensisPath = "C:\Program Files (x86)\NSIS\makensis.exe"
@@ -450,14 +435,42 @@ jobs:
           echo "Release notes:"
           cat RELEASE_NOTES.md
 
+      - name: Sign release assets
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY}" ]; then
+            echo "::warning::RELEASE_SIGNING_KEY is not set. Releases will be unsigned and self-update will refuse them."
+            exit 0
+          fi
+          umask 077
+          key="$(mktemp)"
+          printf '%s\n' "${RELEASE_SIGNING_KEY}" > "$key"
+          cd dist
+          for f in ObtainHub.msi ObtainHub-Setup.exe; do
+            sha="$(sha256sum "$f" | cut -d' ' -f1)"
+            printf 'ohub-release-v1\n%s\n%s\n%s\n' "$TAG" "$f" "$sha" > "$f.msg"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$f.msg" -out "$f.sigbin"
+            base64 -w0 "$f.sigbin" > "$f.sig"
+            rm -f "$f.msg" "$f.sigbin"
+          done
+          rm -f "$key"
+          ls -l
+
       - name: Create Release
-        uses: softprops/action-gh-release@v1
-        with:
-          body_path: RELEASE_NOTES.md
-          files: |
-            dist/ObtainHub.msi
-            dist/ObtainHub-Setup.exe
-            dist/SHA256SUMS
-          generate_release_notes: false
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          flags=()
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" \
+            dist/ObtainHub.msi dist/ObtainHub-Setup.exe dist/SHA256SUMS dist/*.sig \
+            --title "$TAG" --notes-file RELEASE_NOTES.md --verify-tag "${flags[@]}"

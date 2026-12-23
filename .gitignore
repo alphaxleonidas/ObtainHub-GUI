@@ -3,3 +3,8 @@ ObtainHub.msi
 installer/ObtainHub-Setup.exe
 installer/ohub.exe
 
+/gui/target
+*.exe
+*.rar
+*.zip
+/dist

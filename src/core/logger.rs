@@ -10,7 +10,7 @@ pub fn init(verbose: bool) -> Result<()> {
     tracing_subscriber::registry()
         .with(filter)
         .with(fmt::layer()
-            .with_writer(std::io::stdout)
+            .with_writer(std::io::stderr)
             .with_target(false)
             .with_thread_ids(false)
             .with_thread_names(false)

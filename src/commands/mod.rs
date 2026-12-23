@@ -13,6 +13,7 @@ pub mod rollback;
 pub mod completion;
 pub mod doctor;
 pub mod info;
+pub mod assets;
 pub mod remove;
 pub mod add;
 pub mod source;

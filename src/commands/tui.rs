@@ -611,6 +611,7 @@ async fn handle_search_results(
                 file: None,
                 url: None,
                 asset: None,
+                portable: false,
                 dependencies: Vec::new(),
             };
             suspend_tui(terminal)?;

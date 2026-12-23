@@ -180,6 +180,11 @@ fn restore_config_backup(path: &PathBuf, config: &mut ConfigManager, state: &mut
 
 fn set_config_value(config: &mut ConfigManager, key: &str, value: &str) -> Result<()> {
     if key == "github_token" {
+        if value.is_empty() {
+            crate::core::credentials::delete_token();
+            config.get_mut().github_token = None;
+            return Ok(());
+        }
         // The token belongs in the OS credential store, not in a plain text
         // config file. A machine with no credential store keeps it in the
         // config file as before.

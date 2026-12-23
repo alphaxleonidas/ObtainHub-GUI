@@ -2,52 +2,6 @@
 
 All notable changes to this project will be documented in this file.
 
-## [v3.0.72-rc.81] - 2026-12-17
-
-Version consistency fix:
-- `ohub --version` now reports the git tag (e.g. `3.0.72-rc.81`) instead of the base Cargo.toml version (`3.0.72`)
-- Self-update version comparison uses the same git-tag version as the CLI and WebUI
-- WebUI `/doctor` and backup metadata use the same version source
-- WebUI install preserves `version` and `prerelease` request fields when selecting a release
-- Added clap `string` feature so runtime git-tag versions can override clap's compile-time version
-- Verified: `./target/release/ohub --version` prints `ObtainHub CLI 3.0.72-rc.80` before tagging
-- cargo test --release: 65/65 pass
-
-## [v3.0.72-rc.80] - 2026-12-17
-
-WebUI and CLI improvements:
-- Issue 1: Version consistency — WebUI /version endpoint uses git describe (tag) instead of Cargo.toml version; doctor uses current_version()
-- Issue 3: Download progress — install_app now uses background job pattern (same as update_app) so downloads appear in Downloads page with progress bars
-- Issue 4: Folder picker — 60s timeout, topmost dialog, spawn_blocking to prevent WebUI blocking
-- Issue 5: Directory usage — new /directory-usage WebUI endpoint + CLI doctor disk space section for install/download/shim dirs
-- Issue 6: WebUI blocking — drop locks before long operations (put_config saves outside lock)
-- Added windows-sys (Win32_Storage_FileSystem) and libc deps for cross-platform disk space
-- cargo test --release: 65/65 pass
-
-## [v3.0.72-rc.79] - 2026-12-17
-
-Phase 2 critical logic bug fixes:
-- INSTALL-001: remove version fallback — specific version fetch no longer falls back to GitHub search; fails immediately when requested version not found
-- WEB-001/002/003: WebUI download fixes — cancellation uses job's cancel flag (not new AtomicBool), reject 200 on resume (prevents full body appended to partial), cancel check in retry loops
-- SELF-001/002: self-update fixes — correct PowerShell quoting (single quotes doubled, no backslash escapes), atomic binary replace via temp file + rename
-- STATE-001: atomic link_repo state migration — use get_mut() then atomic save, prevents partial corruption on save failure
-- DEPENDENCY-001: rollback newly-installed deps on main app install failure
-- ADD-003: folder app name collision — use parent dir + exe name as repo key, detect and error on duplicate
-- UPDATE-002: portable exe overwrite — write to temp file first, then atomic rename to avoid corruption
-- UPDATE-003: missing checksum treated as verification success — fail closed when verify_checksums=true but no digest available
-- CHECK-001: fuzzy matching false positives — require word boundary for tracked name as suffix of scanned name
-- CONFIG-001: non-atomic config.toml write — atomic write via temp file + rename
-- RATE-001: download retries unlimited — cap at 10 for rate-limit (429/5xx) and network errors, matches GitHub API
-- cargo test --release: 65/65 pass
-
-## [v3.0.72-rc.78] - 2026-12-17
-
-Phase 1 security fixes:
-- SEC-001: tar path traversal protection (safe_join + extract_tar_safely)
-- SEC-002: signature verification mandatory when key configured, fail fast if unset
-- UPDATE-001: atomic restore from backup zip (extract to temp first, then swap)
-- SEC-003: clear github_token from config.toml when credential store succeeds
-
 ## [v3.0.72-rc.77] - 2026-12-02
 
 RC.77: Fix ohub check not detecting new prerelease versions.

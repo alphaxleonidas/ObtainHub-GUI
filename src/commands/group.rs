@@ -70,6 +70,7 @@ pub async fn execute(
                     file: None,
                     url: None,
                     asset: None,
+                    portable: false,
                     dependencies: Vec::new(),
                 };
                 if let Err(e) = crate::commands::install::execute(install_args, config, state, &retry, None).await {

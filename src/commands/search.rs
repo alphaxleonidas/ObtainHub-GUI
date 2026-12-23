@@ -40,21 +40,22 @@ pub async fn execute(args: SearchArgs, config: &ConfigManager, state: &mut State
     // GitHub's 1000-result search cap is hit.
     let mut results: Vec<GitHubRepo> = Vec::new();
     loop {
-        let mut url = format!(
-            "https://api.github.com/search/repositories?q={}&per_page={}&page={}&sort={}&order=desc",
-            urlencoding::encode(&args.query),
-            per_page,
-            page,
-            if args.sort_stars { "stars" } else { "best-match" }
-        );
-
+        let mut q = args.query.clone();
         if args.active_only {
             let year_ago = chrono::Utc::now() - chrono::Duration::days(365);
-            url.push_str(&format!("+pushed:>={}", year_ago.format("%Y-%m-%d")));
+            q.push_str(&format!(" pushed:>={}", year_ago.format("%Y-%m-%d")));
         }
-
         if let Some(lang) = &args.language {
-            url.push_str(&format!("+language:{}", urlencoding::encode(lang)));
+            q.push_str(&format!(" language:{lang}"));
+        }
+        let mut url = format!(
+            "https://api.github.com/search/repositories?q={}&per_page={}&page={}",
+            urlencoding::encode(&q),
+            per_page,
+            page
+        );
+        if args.sort_stars {
+            url.push_str("&sort=stars&order=desc");
         }
 
         if args.dry_run {
@@ -73,6 +74,11 @@ pub async fn execute(args: SearchArgs, config: &ConfigManager, state: &mut State
             return Err(anyhow::anyhow!(
                 "GitHub API rate limited or access denied (403). Set a token: ohub config set github_token <token>"
             ));
+        }
+
+        if !(200..300).contains(&resp.status_code) {
+            let body: String = resp.as_str().unwrap_or("").chars().take(300).collect();
+            return Err(anyhow::anyhow!("GitHub API error {}: {}", resp.status_code, body));
         }
 
         let resp: SearchResponse = resp.json()?;
@@ -173,6 +179,7 @@ pub async fn execute(args: SearchArgs, config: &ConfigManager, state: &mut State
                             file: None,
                             url: None,
                             asset: None,
+                            portable: false,
                             dependencies: Vec::new(),
                             };
                         let retry_config = crate::utils::retry::RetryConfig::from_config(config);

@@ -1,12 +1,7 @@
 /// HTTP 429 rate limit handling for downloads.
 ///
-/// Extracted into a shared module so both the CLI (`core/download.rs`) and
-/// WebUI (`webui/downloads.rs`) use identical retry behaviour instead of
-/// duplicating the logic.
+/// Shared by the download code so retry behaviour lives in one place.
 use minreq::Response;
-
-/// Maximum consecutive 429 responses before giving up.
-pub const DOWNLOAD_RATE_LIMIT_MAX_RETRIES: u32 = 10;
 
 /// Calculate wait time from rate limit headers.
 ///

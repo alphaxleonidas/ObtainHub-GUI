@@ -127,7 +127,7 @@ pub async fn execute(args: CheckArgs, config: &ConfigManager, state: &mut StateM
         }
     }
 
-    if args.repo.is_none() && !args.candidates {
+    if args.repo.is_none() && !args.candidates && crate::commands::self_update::is_configured() {
         if !args.quiet {
             println!("Checking ObtainHub self-update...");
         }
@@ -169,7 +169,7 @@ pub async fn execute(args: CheckArgs, config: &ConfigManager, state: &mut StateM
             if !args.quiet {
                 errors.push((
                     repo.repo.clone(),
-                    "Not a GitHub repository — link it in WebUI to check for updates".to_string(),
+                    "Not a GitHub repository — link it with `ohub link-repo` to check for updates".to_string(),
                 ));
             }
             continue;
@@ -202,7 +202,7 @@ pub async fn execute(args: CheckArgs, config: &ConfigManager, state: &mut StateM
         }
     }
 
-    // Persist update-available info so the WebUI /apps endpoint can show it.
+    // Persist update-available info so the GUI can show it.
     for (repo, _old_version, latest_version) in &outdated {
         if let Some(entry) = state.get_mut().installed.get_mut(repo) {
             entry.update_available = true;
@@ -781,67 +781,6 @@ pub async fn execute(args: CheckArgs, config: &ConfigManager, state: &mut StateM
     Ok(())
 }
 
-/// Result of scanning for unmanaged software + candidate GitHub repos.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct CandidateInfo {
-    pub name: String,
-    pub version: String,
-    pub install_path: String,
-    pub uninstaller: Option<String>,
-    pub candidates: Vec<String>,
-}
-
-/// Scan the Windows uninstall registry for unmanaged software and find
-/// candidate GitHub repositories for each. No interactive dialogs — safe
-/// to call from the WebUI.
-pub async fn scan_candidates(
-    config: &crate::core::ConfigManager,
-    state: &crate::core::StateManager,
-    retry_config: &crate::utils::retry::RetryConfig,
-) -> Result<Vec<CandidateInfo>> {
-    let token_owned = config.github_token();
-    let token = token_owned.as_deref();
-
-    let all = crate::commands::check::enumerate_all_installed_software()?;
-    let tracked = state.list_installed();
-    let (_matched, skipped) = crate::commands::check::partition_git_hub_managed(&all, &tracked);
-
-    // Search GitHub for every unmanaged app concurrently — sequential searches
-    // with per-request retries made the scan take minutes and looked hung.
-    let mut set = tokio::task::JoinSet::new();
-    for entry in &skipped {
-        let name = entry.repo.clone();
-        let token_owned = token.map(|s| s.to_string());
-        let rc = retry_config.clone();
-        set.spawn(async move {
-            let candidates = find_candidate_repos(&name, token_owned.as_deref(), &rc)
-                .await
-                .unwrap_or_default();
-            (name, candidates)
-        });
-    }
-    let mut found: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    while let Some(res) = set.join_next().await {
-        if let Ok((name, c)) = res {
-            found.insert(name, c);
-        }
-    }
-
-    let mut results = Vec::new();
-    for entry in &skipped {
-        results.push(CandidateInfo {
-            name: entry.repo.clone(),
-            version: entry.version.clone(),
-            install_path: entry.install_path.display().to_string(),
-            uninstaller: entry.uninstaller.clone(),
-            candidates: found.remove(&entry.repo).unwrap_or_default(),
-        });
-    }
-
-    results.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(results)
-}
-
 /// Print the release notes of the given repos - the `check --notes` output.
 async fn print_release_notes(
     repos: &[(String, String, String)],
@@ -1008,18 +947,7 @@ fn partition_git_hub_managed(
 
         if let Some(tracked) = tracked.iter().find(|r| {
             let n = r.repo.to_ascii_lowercase();
-            // Require exact match, or match where the scanned name is a suffix
-            // of the tracked repo (e.g. 'ripgrep' matches 'BurntSushi/ripgrep').
-            // Also allow tracked name as suffix of scanned name ONLY at word
-            // boundary (space or separator) to prevent false positives like
-            // 'GitHub Desktop' matching 'Portable GitHub Desktop'.
-            n == name
-                || n.ends_with(&name)
-                || (name.ends_with(&n) && {
-                    let prefix_len = name.len() - n.len();
-                    let prefix = &name[..prefix_len];
-                    prefix.is_empty() || prefix.ends_with(' ') || prefix.ends_with('-') || prefix.ends_with('_')
-                })
+            n == name || name.ends_with(&n) || n.ends_with(&name)
         }) {
             matched.push(crate::core::state::InstalledRepo {
                 repo: tracked.repo.clone(),
@@ -1065,7 +993,6 @@ async fn check_self_update(
         force: false,
         json: false,
         quiet: true,
-        skip_signature: false,
     };
     self_update_execute(args, config, state, retry_config).await
 }

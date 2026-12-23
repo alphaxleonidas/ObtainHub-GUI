@@ -45,17 +45,17 @@
         <div class="layer-label">CLI</div>
         <div class="box cli">
           <h3>ohub CLI</h3>
-          <p>clap-based command line<br>install, check, update,<br>uninstall, config, webui, tui</p>
+          <p>clap-based command line<br>install, check, update,<br>uninstall, config, tui</p>
         </div>
         <div class="arrow down">&#9660;</div>
       </div>
 
-      <!-- WebUI Layer -->
+      <!-- GUI Layer -->
       <div class="layer">
-        <div class="layer-label">WebUI</div>
+        <div class="layer-label">GUI</div>
         <div class="box webui">
-          <h3>ohub webui</h3>
-          <p>Axum HTTP server<br>embedded static SPA<br>auth middleware, downloads<br>registry, config, cleanup</p>
+          <h3>ohub-gui</h3>
+          <p>egui desktop window<br>reads state.json<br>runs ohub.exe<br>as a subprocess</p>
         </div>
         <div class="arrow down">&#9660;</div>
       </div>
@@ -103,13 +103,13 @@
 
   <div class="legend">
     <div class="legend-item"><div class="legend-color" style="border-color:#10b981;"></div>CLI</div>
-    <div class="legend-item"><div class="legend-color" style="border-color:#eab308;"></div>WebUI</div>
+    <div class="legend-item"><div class="legend-color" style="border-color:#eab308;"></div>GUI</div>
     <div class="legend-item"><div class="legend-color" style="border-color:#d97706;"></div>Core logic</div>
     <div class="legend-item"><div class="legend-color" style="border-color:#6b7280;"></div>External systems</div>
   </div>
 
   <div class="note">
-    <b>Data flow:</b> CLI/WebUI &rarr; Core (download, registries, config, state) &rarr; External (GitHub, Crates.io, Windows OS).
+    <b>Data flow:</b> CLI/GUI &rarr; Core (download, registries, config, state) &rarr; External (GitHub, Crates.io, Windows OS).
     All downloads go through <code>core::download::to_file()</code> which writes to a <code>.part</code> file and
     atomically renames on success. Retries use exponential backoff with 429 rate-limit awareness.
   </div>

@@ -67,11 +67,15 @@ pub async fn execute(args: UninstallArgs, config: &mut ConfigManager, state: &mu
                 loop {
                     let still_installed = crate::core::winreg::scan_uninstall_entries()
                         .iter()
-                        .any(|e| crate::core::winreg::find_entry_for_repo(
-                            std::slice::from_ref(e),
-                            &args.repo,
-                            Some(&entry.version),
-                        ).is_some());
+                        .any(|e| {
+                            e.uninstall_string == *uninstaller
+                                || crate::core::winreg::find_entry_for_repo(
+                                    std::slice::from_ref(e),
+                                    &args.repo,
+                                    Some(&entry.version),
+                                )
+                                .is_some()
+                        });
                     if !still_installed {
                         break;
                     }
@@ -86,7 +90,7 @@ pub async fn execute(args: UninstallArgs, config: &mut ConfigManager, state: &mu
                 println!("Ran uninstaller: {}", uninstaller);
             }
             Ok(false) => println!("Registered uninstaller not runnable: {}", uninstaller),
-            Err(e) => eprintln!("Uninstaller failed: {}", e),
+            Err(e) => return Err(anyhow::anyhow!("{} was not uninstalled: {}", args.repo, e)),
         }
     }
 

@@ -100,9 +100,28 @@ pub async fn execute(args: InstallArgs, config: &ConfigManager, state_manager: &
     
     // Determine version to install
     let release = if let Some(version) = &args.version {
-        // Specific version requested: fetch it directly. Do NOT fall back to
-        // search — that would silently install a different repository.
-        registry.fetch_release_by_tag(package_name, version, token).await?
+        match registry.fetch_release_by_tag(package_name, version, token).await {
+            Ok(release) => release,
+            Err(e) => {
+                // Fallback: use GitHub search to find candidates
+                if args.yes {
+                    return Err(e.context(format!("Failed to find release for '{}'", package_name)));
+                }
+                let candidates = search_github_repos(package_name, token, config).await?;
+                if candidates.is_empty() {
+                    return Err(e.context(format!("No candidate repositories found for '{}'", package_name)));
+                }
+                let theme = dialoguer::theme::ColorfulTheme::default();
+                let repo_names: Vec<String> = candidates.to_vec();
+                let choice = dialoguer::Select::with_theme(&theme)
+                    .with_prompt(format!("Repository '{}' not found. Did you mean?", package_name))
+                    .items(&repo_names)
+                    .default(0)
+                    .interact()?;
+                let selected_repo = &repo_names[choice];
+                registry.fetch_latest_release(selected_repo, token).await?
+            }
+        }
     } else if args.prerelease {
             match registry.fetch_latest_release_including_prerelease(package_name, token).await {
                 Ok(release) => release,
@@ -271,17 +290,52 @@ pub async fn execute(args: InstallArgs, config: &ConfigManager, state_manager: &
         }
     }
     
-    // Extract
-    crate::core::assets::extract_archive(&asset.name, &std::fs::read(&asset_path)?, &install_dir)?;
+    let asset_lower = asset.name.to_lowercase();
+    let is_msi = asset_lower.ends_with(".msi");
+    let is_exe = asset_lower.ends_with(".exe");
+    let is_archive = [".zip", ".tar.gz", ".tgz", ".tar.xz", ".txz"]
+        .iter()
+        .any(|ext| asset_lower.ends_with(ext));
+    let run_as_installer = is_msi || (is_exe && !args.portable);
+
+    let mut detected_dir: Option<std::path::PathBuf> = None;
+    let mut detected_uninstaller: Option<String> = None;
+
+    if run_as_installer {
+        println!(
+            "Running the installer for {} (an administrator prompt may appear)...",
+            args.repo
+        );
+        let before = crate::core::scan_uninstall_entries();
+        if let Err(e) = crate::core::elevate::run_installer_with(&asset_path, args.interactive) {
+            let _ = fs::remove_file(&asset_path);
+            let _ = fs::remove_dir(&install_dir);
+            return Err(e);
+        }
+        let after = crate::core::scan_uninstall_entries();
+        let hints = vec![
+            args.repo.rsplit('/').next().unwrap_or(&args.repo).to_string(),
+            args.repo.replace('/', "-"),
+        ];
+        if let Some(entry) = crate::core::detect_install_change(&before, &after, &hints) {
+            if !entry.uninstall_string.is_empty() {
+                detected_uninstaller = Some(entry.uninstall_string.clone());
+            }
+            detected_dir = entry.install_dir();
+        }
+    } else {
+        crate::core::assets::extract_archive(&asset.name, &std::fs::read(&asset_path)?, &install_dir)?;
+    }
     
     // Create installed repo record
     let version_clone = version.clone();
     let installed_repo = crate::core::state::InstalledRepo {
         repo: args.repo.clone(),
         version: version_clone,
-        install_path: install_dir.clone(),
+        install_path: detected_dir.clone().unwrap_or_else(|| install_dir.clone()),
         installed_at: chrono::Utc::now(),
         updated_at: None,
+        uninstaller: detected_uninstaller,
         checksum: Some(crate::core::assets::calculate_sha256_bytes(&std::fs::read(&asset_path)?)),
         metadata: serde_json::json!({
             "source": source.registry_type,
@@ -300,10 +354,27 @@ pub async fn execute(args: InstallArgs, config: &ConfigManager, state_manager: &
     state_manager.add_installed(installed_repo);
     state_manager.save()?;
     
-    // Cleanup asset file
-    let _ = fs::remove_file(&asset_path);
-    
-    println!("Successfully installed {}@{} to {}", args.repo, version, install_dir.display());
+    if run_as_installer || is_archive {
+        let _ = fs::remove_file(&asset_path);
+    }
+
+    if run_as_installer {
+        if detected_dir.is_some() {
+            let _ = fs::remove_dir(&install_dir);
+        }
+        match &detected_dir {
+            Some(dir) => println!(
+                "Installed {}@{} with its own installer to {}",
+                args.repo, version, dir.display()
+            ),
+            None => println!(
+                "Ran the installer for {}@{}. Its install folder could not be detected; ObtainHub still tracks it.",
+                args.repo, version
+            ),
+        }
+    } else {
+        println!("Successfully installed {}@{} to {}", args.repo, version, install_dir.display());
+    }
     Ok(())
 }
 
@@ -357,26 +428,14 @@ async fn install_dependencies(
             file: None,
             url: None,
             asset: None,
+            portable: false,
             // A dependency's own dependencies are not followed: that is what
             // keeps a cycle from recursing.
             dependencies: Vec::new(),
         };
         // Boxed because installing a dependency calls back into execute -
         // an async fn that recurses needs a boxed future.
-        if let Err(e) = Box::pin(execute(dep_args, config, state, retry_config, None)).await {
-            // Rollback: remove newly-installed dependencies from state to avoid
-            // orphaned packages when the main app install fails. We only remove
-            // from state (not full uninstall) since the dependency files may
-            // already exist and shouldn't be deleted blindly.
-            for dep in deps {
-                if state.get_installed(dep).is_some() {
-                    eprintln!("Rolling back dependency {} due to main install failure", dep);
-                    state.remove_installed(dep);
-                }
-            }
-            let _ = state.save();
-            return Err(e);
-        }
+        Box::pin(execute(dep_args, config, state, retry_config, None)).await?;
 
         // Mark the dependency so `ohub uninstall` will not remove it on its
         // own - it belongs to the app that declared it.

@@ -121,12 +121,6 @@ Examples:
   ohub log
   ohub log --lines 100";
 
-const EX_WEBUI: &str = "\
-Examples:
-  ohub webui --port 8080
-  ohub webui --port 8080 --bind 0.0.0.0 --auth\
-";
-
 const EX_GROUP: &str = "\
 Examples:
   ohub group add work firefox notepad
@@ -246,9 +240,6 @@ pub enum Commands {
     /// Show recent log output (scheduled checks, download errors)
     Log(LogArgs),
 
-    /// Start the WebUI HTTP server
-    Webui(WebuiArgs),
-
     /// Manage app groups/profiles
     Group(GroupArgs),
 
@@ -290,6 +281,9 @@ pub enum Commands {
 
     /// Show detailed info about a repository
     Info(InfoArgs),
+
+    /// List the downloadable files of a release
+    Assets(AssetsArgs),
 
     /// Reset ohub state and configuration
     Reset(ResetArgs),
@@ -408,6 +402,25 @@ pub struct InstallArgs {
     /// Specific asset name to install from the release (when multiple exist)
     #[arg(long)]
     pub asset: Option<String>,
+
+    /// Keep a downloaded .exe as a portable app instead of running it as an installer
+    #[arg(long)]
+    pub portable: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AssetsArgs {
+    /// Repository (owner/repo)
+    #[arg(value_name = "REPO")]
+    pub repo: String,
+
+    /// Release tag to list (default: latest)
+    #[arg(long)]
+    pub tag: Option<String>,
+
+    /// Use the newest release even if it is a pre-release
+    #[arg(long)]
+    pub prerelease: bool,
 }
 
 #[derive(Clone, Debug, clap::ValueEnum)]
@@ -751,22 +764,6 @@ pub struct LogArgs {
 }
 
 #[derive(Args, Debug)]
-#[command(after_help = EX_WEBUI)]
-pub struct WebuiArgs {
-    /// Port to listen on (default 8080)
-    #[arg(long, default_value = "8080")]
-    pub port: u16,
-    
-    /// Address to bind to
-    #[arg(long, default_value = "127.0.0.1")]
-    pub bind: String,
-    
-    /// Require authentication on protected endpoints
-    #[arg(long)]
-    pub auth: bool,
-}
-
-#[derive(Args, Debug)]
 #[command(after_help = EX_SCHEDULE)]
 pub struct ScheduleArgs {
     #[command(subcommand)]
@@ -1065,10 +1062,6 @@ pub struct SelfUpdateArgs {
     /// Suppress non-error output
     #[arg(long, short)]
     pub quiet: bool,
-    
-    /// Skip signature verification (not recommended for security)
-    #[arg(long)]
-    pub skip_signature: bool,
 }
 
 #[derive(Args, Debug)]
