@@ -10,6 +10,15 @@ New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\ohub.exe dist\ -Force
 Copy-Item gui\target\release\ohub-gui.exe dist\ -Force
 ```
+
+## Screenshots
+
+<img width="25%" height="25%" alt="image" src="https://github.com/user-attachments/assets/3948a37a-0d46-472f-b811-f6325776de47" /> <img width="25%" height="25%" alt="image" src="https://github.com/user-attachments/assets/eb2dfe47-dea9-4242-88ee-fe3de6dc99a0" /> <img width="25%" height="25%" alt="image" src="https://github.com/user-attachments/assets/13156998-f7a8-4703-a05e-cae7ee6cf9fc" /> <img width="25%" height="25%" alt="image" src="https://github.com/user-attachments/assets/75e34883-e0aa-45b0-a9a8-dd2d46421ce7" />
+
+
+
+
+
 ## ORIGINAL REPO:
 
 # ObtainHub
