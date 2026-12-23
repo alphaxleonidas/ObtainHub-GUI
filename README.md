@@ -1,3 +1,17 @@
+## Obtainhub-GUI
+GUI based implementation of Obtainhub. This project is in *alpha* stage and bugs are expected. This repo is meant to be a backup for the work until I find a specific use case. Then I would update this repo.
+
+## Build Instructions:
+```
+cargo build --release
+cargo build --release --manifest-path gui\Cargo.toml
+
+New-Item -ItemType Directory -Force dist | Out-Null
+Copy-Item target\release\ohub.exe dist\ -Force
+Copy-Item gui\target\release\ohub-gui.exe dist\ -Force
+```
+## ORIGINAL REPO:
+
 # ObtainHub
 
 GitHub-based package updater & manager for Windows x64. Install, update, and track apps from GitHub or custom manifest sources (non-GitHub). Handles MSI/EXE/portable-ZIP installs, folder-managed apps, older-version installs, and per-machine + per-user config.
